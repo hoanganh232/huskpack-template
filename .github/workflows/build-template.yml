@@ -17,7 +17,7 @@ on:
 
 jobs:
   build-template:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 30
 
     steps:
@@ -181,17 +181,35 @@ jobs:
 
           python3 - << 'PY'
           from pathlib import Path
+          import re
+
+          # 1. Hook SingleGameBootstrap into HuskApp.swift
           p = Path("src/app/Husk/HuskApp.swift")
           txt = p.read_text(encoding="utf-8")
           target = "Task { @MainActor in HuskGamepads.shared.start() }"
           assert target in txt, "Expected anchor not found in HuskApp.swift"
-          patched = txt.replace(
-              target,
-              target + "\n        SingleGameBootstrap.startIfStandalone()",
-              1,
+          p.write_text(txt.replace(target, target + "\n        SingleGameBootstrap.startIfStandalone()", 1), encoding="utf-8")
+
+          # 2. Strip HuskJITHelper & HuskDownloadsWidget extensions (not needed for JIT-less Standalone IPA;
+          #    avoids StikJIT Swift 6.4.2 requirement on macos-15 AND saves 2 free Apple ID App IDs per game!)
+          pyml = Path("src/app/project.yml")
+          ytxt = pyml.read_text(encoding="utf-8")
+          ytxt = re.sub(r"\n\s*-\s*target:\s*HuskJITHelper\s*\n", "\n", ytxt)
+          ytxt = re.sub(r"\n\s*-\s*target:\s*HuskDownloadsWidget\s*\n", "\n", ytxt)
+          pyml.write_text(ytxt, encoding="utf-8")
+
+          # 3. Skip HuskJITHelper / HuskDownloadsWidget validation in package_ipa.sh (safe under set -e)
+          pkg = Path("scripts/package_ipa.sh")
+          ptxt = pkg.read_text(encoding="utf-8")
+          ptxt = re.sub(
+              r'for f in "\$APP/PlugIns/HuskJITHelper.*?done',
+              'echo "  ok       standalone JIT-less (JIT/Widget extensions omitted)"',
+              ptxt,
+              count=1,
+              flags=re.S,
           )
-          p.write_text(patched, encoding="utf-8")
-          print("Patched HuskApp.swift successfully!")
+          pkg.write_text(ptxt, encoding="utf-8")
+          print("Patched HuskApp.swift, project.yml, and package_ipa.sh successfully!")
           PY
 
       - name: Build HuskPack-Template-SingleGame.ipa
