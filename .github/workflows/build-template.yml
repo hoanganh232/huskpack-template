@@ -209,7 +209,45 @@ jobs:
               flags=re.S,
           )
           pkg.write_text(ptxt, encoding="utf-8")
-          print("Patched HuskApp.swift, project.yml, and package_ipa.sh successfully!")
+
+          # 4. Fix 3 Swift 6.2.4 (Xcode 26.3) type-checker issues in upstream Husk 3.5.1
+          am = Path("src/app/Husk/ApkMetadata.swift")
+          am_txt = am.read_text(encoding="utf-8")
+          am_old = "let best = found.first { $0.locale == 0 } ?? found[0]"
+          assert am_old in am_txt, "ApkMetadata anchor not found"
+          am.write_text(am_txt.replace(am_old, "let best: ResourceTable.Entry = found.first(where: { $0.locale == 0 }) ?? found[0]", 1), encoding="utf-8")
+
+          bfs = Path("src/app/Husk/HuskBridgeFS.swift")
+          bfs_txt = bfs.read_text(encoding="utf-8")
+          bfs_old_script = (
+              '        let script = "for p in " + safe.joined(separator: " ") + "; do "\n'
+              '                   + "echo \\"#P $p\\"; "\n'
+              '                   + "dumpsys package \\"$p\\" 2>/dev/null | grep -E "\n'
+              '                   + "\\"versionName=|primaryCpuAbi=|categoryHint=|appCategory=\\" | head -8; "\n'
+              '                   + "echo \\"#K\\"; "\n'
+              '                   + "pm path \\"$p\\" 2>/dev/null | sed \'s/^package://\' | "\n'
+              '                   + "while read a; do stat -c %s \\"$a\\" 2>/dev/null; done; done"'
+          )
+          bfs_new_script = (
+              '        let scriptParts: [String] = [\n'
+              '            "for p in ", safe.joined(separator: " "), "; do ",\n'
+              '            "echo \\"#P $p\\"; ",\n'
+              '            "dumpsys package \\"$p\\" 2>/dev/null | grep -E ",\n'
+              '            "\\"versionName=|primaryCpuAbi=|categoryHint=|appCategory=\\" | head -8; ",\n'
+              '            "echo \\"#K\\"; ",\n'
+              '            "pm path \\"$p\\" 2>/dev/null | sed \'s/^package://\' | ",\n'
+              '            "while read a; do stat -c %s \\"$a\\" 2>/dev/null; done; done"\n'
+              '        ]\n'
+              '        let script = scriptParts.joined()'
+          )
+          assert bfs_old_script in bfs_txt, "HuskBridgeFS script anchor not found"
+          bfs_txt = bfs_txt.replace(bfs_old_script, bfs_new_script, 1)
+          bfs_old_trim = "let line = raw.trimmingCharacters(in: .whitespaces)"
+          assert bfs_old_trim in bfs_txt, "HuskBridgeFS trim anchor not found"
+          bfs_txt = bfs_txt.replace(bfs_old_trim, "let line = String(raw).trimmingCharacters(in: CharacterSet.whitespaces)", 1)
+          bfs.write_text(bfs_txt, encoding="utf-8")
+
+          print("Patched HuskApp.swift, project.yml, package_ipa.sh, ApkMetadata.swift, and HuskBridgeFS.swift!")
           PY
 
       - name: Build HuskPack-Template-SingleGame.ipa
