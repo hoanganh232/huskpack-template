@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# GitHub Actions Workflow tự động build `HuskPack-Template-SingleGame.ipa` MIỄN PHÍ trên macOS (~4 phút)
+# Bạn KHÔNG cần mua máy Mac, KHÔNG cần cài Git!
+#
+# Cách dùng:
+# 1. Tạo 1 repo PUBLIC mới trên GitHub.com (ví dụ: huskpack-template).
+# 2. Bấm "Add file" -> "Create new file" -> gõ tên: .github/workflows/build-template.yml
+# 3. Dán toàn bộ nội dung file này vào rồi bấm "Commit changes".
+# 4. Vào tab "Actions" -> chọn "Build HuskPack Single-Game Template IPA" -> bấm "Run workflow".
+# 5. Chờ ~4-6 phút -> tải file Artifact "HuskPack-Template-SingleGame" về, giải nén đặt vào:
+#    D:\HuskPack\cache\Template.ipa
+
+name: Build HuskPack Single-Game Template IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-template:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Leviidev/Husk v3.5.1
+        uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          ref: "3.5.1"
+          path: husk
+
+      - name: Install lightweight build tools (xcodegen, qemu-img, rust ios target)
+        run: |
+          brew install xcodegen qemu
+          rustup target add aarch64-apple-ios
+
+      - name: Download official Husk 3.5.1 IPA and extract prebuilt binaries (saves 55 mins!)
+        working-directory: husk
+        run: |
+          set -euo pipefail
+          curl -fL "https://github.com/Leviidev/Husk/releases/download/3.5.1/Husk.ipa" -o /tmp/Husk-3.5.1.ipa
+          mkdir -p /tmp/husk_extract
+          unzip -q /tmp/Husk-3.5.1.ipa -d /tmp/husk_extract
+          APP="/tmp/husk_extract/Payload/Husk.app"
+
+          # 1. Prebuilt dylibs (QEMU, ANGLE, PS4)
+          mkdir -p build/ios-arm64/lib build/ios-arm64/sysroot/lib
+          cp "$APP/Frameworks/libqemu-aarch64-softmmu.dylib" build/ios-arm64/lib/
+          cp "$APP/Frameworks/libhuskps4.dylib" build/ios-arm64/lib/
+          cp "$APP/Frameworks/libANGLE-shared.dylib" build/ios-arm64/sysroot/lib/
+
+          # 2. Wrap MoltenVK.framework into MoltenVK.xcframework
+          rm -rf build/ios-arm64/lib/MoltenVK.xcframework
+          xcodebuild -create-xcframework \
+            -framework "$APP/Frameworks/MoltenVK.framework" \
+            -output build/ios-arm64/lib/MoltenVK.xcframework
+
+          # 3. Guest kernel, initramfs, UEFI firmware, pc-bios ROMs
+          mkdir -p guests/phase0 third_party/build/qemu-10.0.12-utm/pc-bios
+          cp "$APP/vmlinuz-virt" "$APP/initramfs-virt" guests/phase0/
+          if [ -d "$APP/pc-bios" ]; then
+            cp -R "$APP/pc-bios/." third_party/build/qemu-10.0.12-utm/pc-bios/
+          fi
+          bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+
+          # 4. Java runtime & Android system assets
+          if [ -d "$APP/java-runtime" ]; then
+            mkdir -p build/java-runtime
+            rsync -a "$APP/java-runtime/" build/java-runtime/
+          fi
+          if [ -d "$APP/android-system" ]; then
+            mkdir -p build/android-system
+            rsync -a "$APP/android-system/" build/android-system/
+          fi
+
+      - name: Build Rust rppairing static library (~45s)
+        working-directory: husk
+        run: ./scripts/build_rppairing_ios.sh
+
+      - name: Inject HuskPack Single-Game Auto-Launch Patch
+        working-directory: husk
+        run: |
+          cat << 'SWIFT' > src/app/Husk/SingleGameLauncher.swift
+          // SPDX-License-Identifier: GPL-2.0-or-later
+          import Foundation
+
+          struct HuskPackGameMeta: Codable {
+              let huskpack_version: String?
+              let mode: String?
+              let profile: String?
+              let autoLaunch: Bool?
+              let forceJITLess: Bool?
+              let appName: String?
+              let packageName: String?
+              let version: String?
+              let engine: String?
+              let aotDylibCount: Int?
+          }
+
+          enum SingleGameBootstrap {
+              private static let importedMarkerKey = "huskpack.standalone.imported.v1"
+
+              static var gameDataURL: URL? {
+                  Bundle.main.resourceURL?.appendingPathComponent("GameData", isDirectory: true)
+              }
+
+              static var bundledAPKURL: URL? {
+                  guard let url = gameDataURL?.appendingPathComponent("game.apk"),
+                        FileManager.default.fileExists(atPath: url.path) else { return nil }
+                  return url
+              }
+
+              static var metadata: HuskPackGameMeta? {
+                  guard let url = gameDataURL?.appendingPathComponent("game.json"),
+                        let data = try? Data(contentsOf: url) else { return nil }
+                  return try? JSONDecoder().decode(HuskPackGameMeta.self, from: data)
+              }
+
+              static var isStandaloneMode: Bool {
+                  bundledAPKURL != nil && (metadata?.autoLaunch ?? true)
+              }
+
+              static func startIfStandalone() {
+                  guard isStandaloneMode, let apkURL = bundledAPKURL else { return }
+                  let meta = metadata
+
+                  let d = UserDefaults.standard
+                  d.set(999, forKey: "husk.onboardingVersion")
+                  d.set(false, forKey: "husk.autoStart")
+                  if meta?.forceJITLess ?? true {
+                      JITLess.enabled = true
+                  }
+                  HuskLog.log("huskpack", "Standalone mode active for \(meta?.appName ?? apkURL.lastPathComponent)")
+
+                  Task { @MainActor in
+                      let store = TranslationLayerStore.shared
+                      let pkgHint = meta?.packageName ?? ""
+                      let marker = "\(pkgHint):\(meta?.version ?? "1")"
+
+                      if d.string(forKey: importedMarkerKey) != marker || store.apps.isEmpty {
+                          HuskLog.log("huskpack", "Importing embedded GameData/game.apk...")
+                          store.add([apkURL], move: false)
+                          for _ in 0..<900 {
+                              try? await Task.sleep(nanoseconds: 100_000_000)
+                              if store.busy == nil && !store.apps.isEmpty { break }
+                          }
+                          d.set(marker, forKey: importedMarkerKey)
+                      }
+
+                      guard let app = store.apps.first(where: { !pkgHint.isEmpty && $0.packageName == pkgHint }) ?? store.apps.first else {
+                          HuskLog.log("huskpack", "No imported TLApp found after standalone bootstrap")
+                          return
+                      }
+
+                      if let firstApk = app.apks.first,
+                         let srcSettings = gameDataURL?.appendingPathComponent("settings.json"),
+                         FileManager.default.fileExists(atPath: srcSettings.path) {
+                          let appDir = URL(fileURLWithPath: firstApk).deletingLastPathComponent()
+                          let dstSettings = appDir.appendingPathComponent("settings.json")
+                          if !FileManager.default.fileExists(atPath: dstSettings.path) {
+                              try? FileManager.default.copyItem(at: srcSettings, to: dstSettings)
+                          }
+                      }
+
+                      HuskLog.log("huskpack", "Auto-launching standalone game id=\(app.id)")
+                      let r = Router.shared
+                      r.tab = .library
+                      r.library = [.game(app.id)]
+                      r.autoPlay = app.id
+                  }
+              }
+          }
+          SWIFT
+
+          python3 - << 'PY'
+          from pathlib import Path
+          p = Path("src/app/Husk/HuskApp.swift")
+          txt = p.read_text(encoding="utf-8")
+          target = "Task { @MainActor in HuskGamepads.shared.start() }"
+          assert target in txt, "Expected anchor not found in HuskApp.swift"
+          patched = txt.replace(
+              target,
+              target + "\n        SingleGameBootstrap.startIfStandalone()",
+              1,
+          )
+          p.write_text(patched, encoding="utf-8")
+          print("Patched HuskApp.swift successfully!")
+          PY
+
+      - name: Build HuskPack-Template-SingleGame.ipa
+        working-directory: husk
+        run: |
+          mkdir -p build
+          ./scripts/package_ipa.sh "$PWD/build/HuskPack-Template-SingleGame.ipa"
+
+      - name: Upload Template IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuskPack-Template-SingleGame
+          path: husk/build/HuskPack-Template-SingleGame.ipa
+          retention-days: 30
