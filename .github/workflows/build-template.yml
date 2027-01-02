@@ -1164,7 +1164,33 @@ jobs:
               { NULL, NULL, NULL, NULL }'''
           hle_c.write_text(hle_txt.replace(hle_tbl_anchor, seacow_tbl, 1), encoding="utf-8")
 
-          print("Patched HuskApp, Pure-Game UI, left-edge Back fix, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, safe JNI String, NULL-safe DIR*, GLSurfaceView layout wait, UnitySendMessage queue, and Seacow SDK HLE!")
+          # 11. Android-accurate C locale in husk-tl-bionic-str.c
+          #     On real Android, LANG/LC_ALL are unset and setlocale(LC_ALL, NULL) returns "C", so Unity/IL2CPP
+          #     falls back to CultureInfo.InvariantCulture (OEMCodePage == 0 -> UTF-8). Forcing "en_US.UTF-8"
+          #     sets OEMCodePage = 437, which crashes SharpZipLib (NotSupportedException: CodePage 437 not supported)
+          #     in Unity games that do not bundle I18N.West.dll.
+          bstr_c = Path("src/translation-layer-next/husk-tl-bionic-str.c")
+          bstxt = bstr_c.read_text(encoding="utf-8")
+          bstr_patches = [
+              (
+                  '    static _Atomic int utf8 = 1;',
+                  '    static _Atomic int utf8 = 0;',
+              ),
+              (
+                  '    return atomic_load(&utf8) ? "en_US.UTF-8" : "en_US";',
+                  '    return atomic_load(&utf8) ? "en_US.UTF-8" : "C";',
+              ),
+              (
+                  '    if (name && (!strcmp(name, "LANG") || !strncmp(name, "LC_", 3)) && locale_is_c(v))\n        return "en_US.UTF-8";',
+                  '    if (name && (!strcmp(name, "LANG") || !strncmp(name, "LC_", 3)) && locale_is_c(v))\n        return NULL;',
+              ),
+          ]
+          for old_s, new_s in bstr_patches:
+              assert old_s in bstxt, f"husk-tl-bionic-str.c anchor missing: {old_s[:50]}"
+              bstxt = bstxt.replace(old_s, new_s, 1)
+          bstr_c.write_text(bstxt, encoding="utf-8")
+
+          print("Patched HuskApp, Pure-Game UI, left-edge Back fix, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, safe JNI String, NULL-safe DIR*, GLSurfaceView layout wait, UnitySendMessage queue, Seacow SDK HLE, and Android C locale!")
           PY
 
       - name: Build HuskPack-Template-SingleGame.ipa
