@@ -36,9 +36,15 @@ jobs:
           ref: "3.5.1"
           path: husk
 
-      - name: Install lightweight build tools (xcodegen, qemu-img, rust ios target)
+      - name: Install lightweight build tools (prebuilt xcodegen + rust ios target, ~5s)
         run: |
-          brew install xcodegen qemu
+          set -euo pipefail
+          curl -fL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o /tmp/xcodegen.zip
+          mkdir -p /tmp/xg
+          unzip -q /tmp/xcodegen.zip -d /tmp/xg
+          chmod +x /tmp/xg/xcodegen/bin/xcodegen /tmp/xg/xcodegen/install.sh
+          sudo /tmp/xg/xcodegen/install.sh /usr/local
+          xcodegen --version
           rustup target add aarch64-apple-ios
 
       - name: Download official Husk 3.5.1 IPA and extract prebuilt binaries (saves 55 mins!)
@@ -69,6 +75,10 @@ jobs:
             cp -R "$APP/pc-bios/." third_party/build/qemu-10.0.12-utm/pc-bios/
           fi
           bzip2 -c "$APP/edk2-aarch64-code.fd" > third_party/build/qemu-10.0.12-utm/pc-bios/edk2-aarch64-code.fd.bz2
+
+          # 3b. Pre-generated qcow2/vars seeds (avoids needing qemu-img / Homebrew qemu!)
+          mkdir -p build/seeds
+          cp "$APP/lineage-efi-vars-seed.fd" "$APP/lineage-vdb-seed.qcow2" build/seeds/
 
           # 4. Java runtime & Android system assets
           if [ -d "$APP/java-runtime" ]; then
@@ -192,10 +202,31 @@ jobs:
 
           # 2. Strip HuskJITHelper & HuskDownloadsWidget extensions (not needed for JIT-less Standalone IPA;
           #    avoids StikJIT Swift 6.4.2 requirement on macos-15 AND saves 2 free Apple ID App IDs per game!)
+          #    Also copy pre-generated qcow2/vars seeds from build/seeds instead of requiring qemu-img.
           pyml = Path("src/app/project.yml")
           ytxt = pyml.read_text(encoding="utf-8")
           ytxt = re.sub(r"\n\s*-\s*target:\s*HuskJITHelper\s*\n", "\n", ytxt)
           ytxt = re.sub(r"\n\s*-\s*target:\s*HuskDownloadsWidget\s*\n", "\n", ytxt)
+          qemu_old = (
+              '          QEMU_IMG="$(command -v qemu-img || true)"\n'
+              '          if [ -z "$QEMU_IMG" ]; then\n'
+              '            echo "error: qemu-img is required to generate the firmware and userdata seeds" >&2\n'
+              '            exit 1\n'
+              '          fi\n'
+              '          VARS_SEED="$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/lineage-efi-vars-seed.fd"\n'
+              '          VDB_SEED="$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/lineage-vdb-seed.qcow2"\n'
+              '          rm -f "$VARS_SEED" "$VDB_SEED"\n'
+              '          "$QEMU_IMG" create -f qcow2 "$VARS_SEED" 64M\n'
+              '          "$QEMU_IMG" create -f qcow2 "$VDB_SEED" 16G'
+          )
+          qemu_new = (
+              '          VARS_SEED="$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/lineage-efi-vars-seed.fd"\n'
+              '          VDB_SEED="$BUILT_PRODUCTS_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/lineage-vdb-seed.qcow2"\n'
+              '          cp -f "$SRCROOT/../../build/seeds/lineage-efi-vars-seed.fd" "$VARS_SEED"\n'
+              '          cp -f "$SRCROOT/../../build/seeds/lineage-vdb-seed.qcow2" "$VDB_SEED"'
+          )
+          assert qemu_old in ytxt, "project.yml qemu-img anchor not found"
+          ytxt = ytxt.replace(qemu_old, qemu_new, 1)
           pyml.write_text(ytxt, encoding="utf-8")
 
           # 3. Skip HuskJITHelper / HuskDownloadsWidget validation in package_ipa.sh (safe under set -e)
