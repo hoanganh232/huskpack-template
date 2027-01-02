@@ -109,6 +109,8 @@ jobs:
           cat << 'SWIFT' > src/app/Husk/SingleGameLauncher.swift
           // SPDX-License-Identifier: GPL-2.0-or-later
           import Foundation
+          import SwiftUI
+          import UIKit
 
           struct HuskPackGameMeta: Codable {
               let huskpack_version: String?
@@ -124,7 +126,7 @@ jobs:
           }
 
           enum SingleGameBootstrap {
-              private static let importedMarkerKey = "huskpack.standalone.imported.v1"
+              private static let importedMarkerKey = "huskpack.standalone.imported.v2"
 
               static var gameDataURL: URL? {
                   Bundle.main.resourceURL?.appendingPathComponent("GameData", isDirectory: true)
@@ -146,53 +148,131 @@ jobs:
                   bundledAPKURL != nil && (metadata?.autoLaunch ?? true)
               }
 
-              static func startIfStandalone() {
-                  guard isStandaloneMode, let apkURL = bundledAPKURL else { return }
+              static func configureDefaults() {
+                  guard isStandaloneMode else { return }
                   let meta = metadata
-
                   let d = UserDefaults.standard
                   d.set(999, forKey: "husk.onboardingVersion")
                   d.set(false, forKey: "husk.autoStart")
                   if meta?.forceJITLess ?? true {
                       JITLess.enabled = true
                   }
-                  HuskLog.log("huskpack", "Standalone mode active for \(meta?.appName ?? apkURL.lastPathComponent)")
+                  HuskLog.log("huskpack", "Standalone mode active for \(meta?.appName ?? "game")")
+              }
 
-                  Task { @MainActor in
-                      let store = TranslationLayerStore.shared
-                      let pkgHint = meta?.packageName ?? ""
-                      let marker = "\(pkgHint):\(meta?.version ?? "1")"
+              @MainActor
+              static func prepareStandaloneApp(onStatus: @escaping (String) -> Void) async -> TLApp? {
+                  guard let apkURL = bundledAPKURL else { return nil }
+                  let meta = metadata
+                  let d = UserDefaults.standard
+                  let store = TranslationLayerStore.shared
+                  let pkgHint = meta?.packageName ?? ""
+                  let apkAttrs = try? FileManager.default.attributesOfItem(atPath: apkURL.path)
+                  let apkSize = (apkAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+                  let marker = "\(pkgHint):\(meta?.version ?? "1"):\(apkSize)"
+                  let markerChanged = (d.string(forKey: importedMarkerKey) != marker)
 
-                      if d.string(forKey: importedMarkerKey) != marker || store.apps.isEmpty {
-                          HuskLog.log("huskpack", "Importing embedded GameData/game.apk...")
-                          store.add([apkURL], move: false)
-                          for _ in 0..<900 {
-                              try? await Task.sleep(nanoseconds: 100_000_000)
-                              if store.busy == nil && !store.apps.isEmpty { break }
+                  if store.apps.isEmpty {
+                      onStatus("Đang nạp dữ liệu game lần đầu...")
+                      HuskLog.log("huskpack", "Importing embedded GameData/game.apk (size=\(apkSize))...")
+                      store.add([apkURL], move: false)
+                      for _ in 0..<900 {
+                          try? await Task.sleep(nanoseconds: 100_000_000)
+                          if store.busy == nil && !store.apps.isEmpty { break }
+                      }
+                  } else if markerChanged {
+                      if let existing = store.apps.first(where: { !pkgHint.isEmpty && $0.packageName == pkgHint }) ?? store.apps.first,
+                         let dstApkPath = existing.apks.first {
+                          onStatus("Đang cập nhật dữ liệu game...")
+                          HuskLog.log("huskpack", "Refreshing embedded game.apk in place (marker=\(marker))")
+                          let dstApkURL = URL(fileURLWithPath: dstApkPath)
+                          let tmpApkURL = dstApkURL.deletingLastPathComponent().appendingPathComponent("game.apk.new")
+                          try? FileManager.default.removeItem(at: tmpApkURL)
+                          if (try? FileManager.default.copyItem(at: apkURL, to: tmpApkURL)) != nil {
+                              _ = try? FileManager.default.replaceItemAt(dstApkURL, withItemAt: tmpApkURL)
                           }
-                          d.set(marker, forKey: importedMarkerKey)
                       }
+                  }
 
-                      guard let app = store.apps.first(where: { !pkgHint.isEmpty && $0.packageName == pkgHint }) ?? store.apps.first else {
-                          HuskLog.log("huskpack", "No imported TLApp found after standalone bootstrap")
-                          return
+                  guard let app = store.apps.first(where: { !pkgHint.isEmpty && $0.packageName == pkgHint }) ?? store.apps.first else {
+                      HuskLog.log("huskpack", "No imported TLApp found after standalone bootstrap")
+                      return nil
+                  }
+
+                  if let firstApk = app.apks.first,
+                     let srcSettings = gameDataURL?.appendingPathComponent("settings.json"),
+                     FileManager.default.fileExists(atPath: srcSettings.path) {
+                      let appDir = URL(fileURLWithPath: firstApk).deletingLastPathComponent()
+                      let dstSettings = appDir.appendingPathComponent("settings.json")
+                      if markerChanged || !FileManager.default.fileExists(atPath: dstSettings.path) {
+                          try? FileManager.default.removeItem(at: dstSettings)
+                          try? FileManager.default.copyItem(at: srcSettings, to: dstSettings)
+                          HuskLog.log("huskpack", "Installed bundled settings.json for \(app.id)")
                       }
+                  }
 
-                      if let firstApk = app.apks.first,
-                         let srcSettings = gameDataURL?.appendingPathComponent("settings.json"),
-                         FileManager.default.fileExists(atPath: srcSettings.path) {
-                          let appDir = URL(fileURLWithPath: firstApk).deletingLastPathComponent()
-                          let dstSettings = appDir.appendingPathComponent("settings.json")
-                          if !FileManager.default.fileExists(atPath: dstSettings.path) {
-                              try? FileManager.default.copyItem(at: srcSettings, to: dstSettings)
+                  if markerChanged {
+                      d.set(marker, forKey: importedMarkerKey)
+                  }
+                  return app
+              }
+          }
+
+          struct SingleGameRootView: View {
+              @State private var activeApp: TLApp?
+              @State private var showSettings = false
+              @State private var statusText: String = "Đang khởi chạy..."
+              @State private var bootedOnce = false
+
+              var body: some View {
+                  ZStack {
+                      Color.black.ignoresSafeArea()
+                      if let app = activeApp {
+                          TLAttemptView(app: app)
+                              .id(app.id)
+                      } else {
+                          VStack(spacing: 14) {
+                              ProgressView()
+                                  .tint(.white)
+                                  .scaleEffect(1.25)
+                              Text(SingleGameBootstrap.metadata?.appName ?? "Loading...")
+                                  .font(.headline)
+                                  .foregroundStyle(.white)
+                              Text(statusText)
+                                  .font(.subheadline)
+                                  .foregroundStyle(.white.opacity(0.7))
                           }
+                          .padding()
                       }
-
-                      HuskLog.log("huskpack", "Auto-launching standalone game id=\(app.id)")
-                      let r = Router.shared
-                      r.tab = .library
-                      r.library = [.game(app.id)]
-                      r.autoPlay = app.id
+                  }
+                  .task {
+                      guard !bootedOnce else { return }
+                      bootedOnce = true
+                      let app = await SingleGameBootstrap.prepareStandaloneApp { msg in
+                          statusText = msg
+                      }
+                      if let app {
+                          HuskLog.log("huskpack", "Direct standalone launch TLAttemptView id=\(app.id)")
+                          activeApp = app
+                      } else {
+                          statusText = "Không thể nạp dữ liệu game."
+                      }
+                  }
+                  .onReceive(NotificationCenter.default.publisher(for: TLUnityUIView.huskStopPlaying)) { _ in
+                      showSettings = true
+                  }
+                  .sheet(isPresented: $showSettings) {
+                      if let app = activeApp {
+                          NavigationView {
+                              TLAppSettingsView(app: app)
+                                  .toolbar {
+                                      ToolbarItem(placement: .navigationBarTrailing) {
+                                          Button("Đóng") { showSettings = false }
+                                      }
+                                  }
+                          }
+                          .navigationViewStyle(.stack)
+                      }
                   }
               }
           }
@@ -202,12 +282,49 @@ jobs:
           from pathlib import Path
           import re
 
-          # 1. Hook SingleGameBootstrap into HuskApp.swift
+          # 1. Hook SingleGameBootstrap & direct SingleGameRootView into HuskApp.swift (no TabHostingController race!)
           p = Path("src/app/Husk/HuskApp.swift")
           txt = p.read_text(encoding="utf-8")
           target = "Task { @MainActor in HuskGamepads.shared.start() }"
           assert target in txt, "Expected anchor not found in HuskApp.swift"
-          p.write_text(txt.replace(target, target + "\n        SingleGameBootstrap.startIfStandalone()", 1), encoding="utf-8")
+          txt = txt.replace(target, target + "\n        SingleGameBootstrap.configureDefaults()", 1)
+          root_old = (
+              "                if KernariumLab.enabled {\n"
+              "                    KernariumScreen()\n"
+              "                } else {\n"
+              "                    ContentView()\n"
+              "                }"
+          )
+          root_new = (
+              "                if KernariumLab.enabled {\n"
+              "                    KernariumScreen()\n"
+              "                } else if SingleGameBootstrap.isStandaloneMode {\n"
+              "                    SingleGameRootView()\n"
+              "                } else {\n"
+              "                    ContentView()\n"
+              "                }"
+          )
+          assert root_old in txt, "Expected WindowGroup root anchor not found in HuskApp.swift"
+          txt = txt.replace(root_old, root_new, 1)
+          p.write_text(txt, encoding="utf-8")
+
+          # 1b. In standalone mode, tapping Close on the 3-finger overlay opens the per-game Settings sheet
+          tlu = Path("src/app/Husk/TLUnityView.swift")
+          tlu_txt = tlu.read_text(encoding="utf-8")
+          close_old = '            Button { dismiss() } label: {\n                Label("Close", systemImage: "xmark").font(.system(size: 13, weight: .semibold))\n            }'
+          close_new = (
+              '            Button {\n'
+              '                if SingleGameBootstrap.isStandaloneMode {\n'
+              '                    NotificationCenter.default.post(name: TLUnityUIView.huskStopPlaying, object: nil)\n'
+              '                } else {\n'
+              '                    dismiss()\n'
+              '                }\n'
+              '            } label: {\n'
+              '                Label(SingleGameBootstrap.isStandaloneMode ? "Settings" : "Close", systemImage: SingleGameBootstrap.isStandaloneMode ? "slider.horizontal.3" : "xmark").font(.system(size: 13, weight: .semibold))\n'
+              '            }'
+          )
+          assert close_old in tlu_txt, "Expected Close button anchor not found in TLUnityView.swift"
+          tlu.write_text(tlu_txt.replace(close_old, close_new, 1), encoding="utf-8")
 
           # 2. Strip HuskJITHelper & HuskDownloadsWidget extensions (not needed for JIT-less Standalone IPA;
           #    avoids StikJIT Swift 6.4.2 requirement on macos-15 AND saves 2 free Apple ID App IDs per game!)
