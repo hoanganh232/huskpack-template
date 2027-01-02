@@ -247,7 +247,64 @@ jobs:
           bfs_txt = bfs_txt.replace(bfs_old_trim, "let line = String(raw).trimmingCharacters(in: CharacterSet.whitespaces)", 1)
           bfs.write_text(bfs_txt, encoding="utf-8")
 
-          print("Patched HuskApp.swift, project.yml, package_ipa.sh, ApkMetadata.swift, and HuskBridgeFS.swift!")
+          # 5. Unity 2017/2018 5-arg UnityWebRequest.<init> compatibility (husk-tl-jni-http.c)
+          http_c = Path("src/translation-layer-next/husk-tl-jni-http.c")
+          htxt = http_c.read_text(encoding="utf-8")
+          uwr_anchor = '    u->timeout_ms = c->args[5].i;\n}'
+          assert uwr_anchor in htxt, "UWR_init anchor not found"
+          htxt = htxt.replace(
+              uwr_anchor,
+              uwr_anchor
+              + '\nstatic void UWR_init5(tl_jcall *c)\n'
+              + '{\n'
+              + '    /* Unity 2017/2018: (long nativeRequest, String method, Map headers, String url, int timeoutMs) */\n'
+              + '    uwr *u = U(c->self);\n'
+              + '    u->ptr = c->args[0].j;\n'
+              + '    u->method = strdup(S(c->args[1].l));\n'
+              + '    u->headers = c->args[2].l ? tl_jni_ref(c->args[2].l) : NULL;\n'
+              + '    u->url = strdup(S(c->args[3].l));\n'
+              + '    u->timeout_ms = c->args[4].i;\n'
+              + '}',
+              1,
+          )
+          uwr_reg = '    M_(CLS, "<init>", "(JLjava/lang/String;Ljava/util/Map;Ljava/lang/String;ZI)V", UWR_init),'
+          assert uwr_reg in htxt, "UWR_init registration anchor not found"
+          htxt = htxt.replace(
+              uwr_reg,
+              uwr_reg + '\n    M_(CLS, "<init>", "(JLjava/lang/String;Ljava/util/Map;Ljava/lang/String;I)V", UWR_init5),',
+              1,
+          )
+          http_c.write_text(htxt, encoding="utf-8")
+
+          # 6. Safe empty-string ("") fallback for unimplemented 3rd-party Java methods returning String (husk-tl-jni.c)
+          #    Prevents C# NullReferenceException in Unity/Android games calling publisher/ad SDK info getters.
+          jni_c = Path("src/translation-layer-next/husk-tl-jni.c")
+          jtxt = jni_c.read_text(encoding="utf-8")
+          jni_anchor = '    if (!m->warned) {\n        m->warned = true;\n        tl_log_line("jni: UNIMPLEMENTED Java method %s.%s%s (returning zero)", m->cls->name, m->name, m->sig);\n    }\n    return g_zero;'
+          assert jni_anchor in jtxt, "JNI unimplemented anchor not found"
+          jni_repl = (
+              '    bool safe_empty_str = (m->retk == \'L\' && m->sig && strstr(m->sig, ")Ljava/lang/String;") != NULL\n'
+              '                           && m->cls && m->cls->name\n'
+              '                           && strncmp(m->cls->name, "java/", 5) != 0\n'
+              '                           && strncmp(m->cls->name, "javax/", 6) != 0\n'
+              '                           && strncmp(m->cls->name, "android/os/Bundle", 17) != 0\n'
+              '                           && strncmp(m->cls->name, "android/content/SharedPreferences", 33) != 0\n'
+              '                           && strncmp(m->cls->name, "android/content/Intent", 22) != 0);\n'
+              '    if (!m->warned) {\n'
+              '        m->warned = true;\n'
+              '        tl_log_line("jni: UNIMPLEMENTED Java method %s.%s%s (returning %s)",\n'
+              '                    m->cls->name, m->name, m->sig, safe_empty_str ? "\\"\\"" : "zero");\n'
+              '    }\n'
+              '    if (safe_empty_str) {\n'
+              '        jvalue v; v.j = 0; v.l = tl_jni_new_string("");\n'
+              '        if (v.l) tl_jni_ref(v.l);\n'
+              '        return v;\n'
+              '    }\n'
+              '    return g_zero;'
+          )
+          jni_c.write_text(jtxt.replace(jni_anchor, jni_repl, 1), encoding="utf-8")
+
+          print("Patched HuskApp, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, and safe JNI empty-String fallback!")
           PY
 
       - name: Build HuskPack-Template-SingleGame.ipa
