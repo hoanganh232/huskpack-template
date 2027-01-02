@@ -126,7 +126,7 @@ jobs:
           }
 
           enum SingleGameBootstrap {
-              private static let importedMarkerKey = "huskpack.standalone.imported.v2"
+              private static let importedMarkerKey = "huskpack.standalone.imported.v3"
 
               static var gameDataURL: URL? {
                   Bundle.main.resourceURL?.appendingPathComponent("GameData", isDirectory: true)
@@ -157,11 +157,11 @@ jobs:
                   if meta?.forceJITLess ?? true {
                       JITLess.enabled = true
                   }
-                  HuskLog.log("huskpack", "Standalone mode active for \(meta?.appName ?? "game")")
+                  HuskLog.log("huskpack", "Standalone pure-game mode active for \(meta?.appName ?? "game")")
               }
 
               @MainActor
-              static func prepareStandaloneApp(onStatus: @escaping (String) -> Void) async -> TLApp? {
+              static func prepareStandaloneApp() async -> TLApp? {
                   guard let apkURL = bundledAPKURL else { return nil }
                   let meta = metadata
                   let d = UserDefaults.standard
@@ -173,7 +173,6 @@ jobs:
                   let markerChanged = (d.string(forKey: importedMarkerKey) != marker)
 
                   if store.apps.isEmpty {
-                      onStatus("Đang nạp dữ liệu game lần đầu...")
                       HuskLog.log("huskpack", "Importing embedded GameData/game.apk (size=\(apkSize))...")
                       store.add([apkURL], move: false)
                       for _ in 0..<900 {
@@ -183,7 +182,6 @@ jobs:
                   } else if markerChanged {
                       if let existing = store.apps.first(where: { !pkgHint.isEmpty && $0.packageName == pkgHint }) ?? store.apps.first,
                          let dstApkPath = existing.apks.first {
-                          onStatus("Đang cập nhật dữ liệu game...")
                           HuskLog.log("huskpack", "Refreshing embedded game.apk in place (marker=\(marker))")
                           let dstApkURL = URL(fileURLWithPath: dstApkPath)
                           let tmpApkURL = dstApkURL.deletingLastPathComponent().appendingPathComponent("game.apk.new")
@@ -207,7 +205,7 @@ jobs:
                       if markerChanged || !FileManager.default.fileExists(atPath: dstSettings.path) {
                           try? FileManager.default.removeItem(at: dstSettings)
                           try? FileManager.default.copyItem(at: srcSettings, to: dstSettings)
-                          HuskLog.log("huskpack", "Installed bundled settings.json for \(app.id)")
+                          HuskLog.log("huskpack", "Installed bundled pure-game settings.json for \(app.id)")
                       }
                   }
 
@@ -218,10 +216,9 @@ jobs:
               }
           }
 
+          /// Pure native-feeling game root view: zero Husk bars, zero 3-finger hints, zero Husk menus.
           struct SingleGameRootView: View {
               @State private var activeApp: TLApp?
-              @State private var showSettings = false
-              @State private var statusText: String = "Đang khởi chạy..."
               @State private var bootedOnce = false
 
               var body: some View {
@@ -231,47 +228,18 @@ jobs:
                           TLAttemptView(app: app)
                               .id(app.id)
                       } else {
-                          VStack(spacing: 14) {
-                              ProgressView()
-                                  .tint(.white)
-                                  .scaleEffect(1.25)
-                              Text(SingleGameBootstrap.metadata?.appName ?? "Loading...")
-                                  .font(.headline)
-                                  .foregroundStyle(.white)
-                              Text(statusText)
-                                  .font(.subheadline)
-                                  .foregroundStyle(.white.opacity(0.7))
-                          }
-                          .padding()
+                          ProgressView()
+                              .tint(.white)
+                              .scaleEffect(1.2)
                       }
                   }
+                  .statusBarHidden(true)
                   .task {
                       guard !bootedOnce else { return }
                       bootedOnce = true
-                      let app = await SingleGameBootstrap.prepareStandaloneApp { msg in
-                          statusText = msg
-                      }
-                      if let app {
-                          HuskLog.log("huskpack", "Direct standalone launch TLAttemptView id=\(app.id)")
+                      if let app = await SingleGameBootstrap.prepareStandaloneApp() {
+                          HuskLog.log("huskpack", "Direct pure-game launch id=\(app.id)")
                           activeApp = app
-                      } else {
-                          statusText = "Không thể nạp dữ liệu game."
-                      }
-                  }
-                  .onReceive(NotificationCenter.default.publisher(for: TLUnityUIView.huskStopPlaying)) { _ in
-                      showSettings = true
-                  }
-                  .sheet(isPresented: $showSettings) {
-                      if let app = activeApp {
-                          NavigationView {
-                              TLAppSettingsView(app: app)
-                                  .toolbar {
-                                      ToolbarItem(placement: .navigationBarTrailing) {
-                                          Button("Đóng") { showSettings = false }
-                                      }
-                                  }
-                          }
-                          .navigationViewStyle(.stack)
                       }
                   }
               }
@@ -308,23 +276,80 @@ jobs:
           txt = txt.replace(root_old, root_new, 1)
           p.write_text(txt, encoding="utf-8")
 
-          # 1b. In standalone mode, tapping Close on the 3-finger overlay opens the per-game Settings sheet
+          # 1b. Pure-game UI in standalone mode: hide Husk top bar, 3-finger hint/menu, corner stats & Husk report overlay
+          #     (When installed as plain Husk.ipa without GameData/game.apk, isStandaloneMode == false so 100% of Husk UI stays intact!)
           tlu = Path("src/app/Husk/TLUnityView.swift")
           tlu_txt = tlu.read_text(encoding="utf-8")
-          close_old = '            Button { dismiss() } label: {\n                Label("Close", systemImage: "xmark").font(.system(size: 13, weight: .semibold))\n            }'
-          close_new = (
-              '            Button {\n'
-              '                if SingleGameBootstrap.isStandaloneMode {\n'
-              '                    NotificationCenter.default.post(name: TLUnityUIView.huskStopPlaying, object: nil)\n'
-              '                } else {\n'
-              '                    dismiss()\n'
+          tlu_patches = [
+              (
+                  "        if engine == .unity { addSubview(stats) }",
+                  "        if engine == .unity, !SingleGameBootstrap.isStandaloneMode { addSubview(stats) }",
+              ),
+              (
+                  "        _uiHidden = State(initialValue: loaded.cleanView)",
+                  "        _uiHidden = State(initialValue: SingleGameBootstrap.isStandaloneMode ? true : loaded.cleanView)",
+              ),
+              (
+                  "    private func toggleInterface() {\n        withAnimation(.easeInOut(duration: 0.15)) { uiHidden.toggle() }\n        if uiHidden { showHint() }\n    }",
+                  "    private func toggleInterface() {\n        if SingleGameBootstrap.isStandaloneMode { return }\n        withAnimation(.easeInOut(duration: 0.15)) { uiHidden.toggle() }\n        if uiHidden { showHint() }\n    }",
+              ),
+              (
+                  "    private func showHint() {\n        hint = true",
+                  "    private func showHint() {\n        if SingleGameBootstrap.isStandaloneMode { return }\n        hint = true",
+              ),
+              (
+                  "        .overlay { if let d = stoppedWhy { AppStoppedOverlay(app: app, diagnosis: d) { dismiss() } } }",
+                  "        .overlay { if !SingleGameBootstrap.isStandaloneMode, let d = stoppedWhy { AppStoppedOverlay(app: app, diagnosis: d) { dismiss() } } }",
+              ),
+          ]
+          for old_s, new_s in tlu_patches:
+              assert old_s in tlu_txt, f"TLUnityView anchor missing: {old_s[:50]}"
+              tlu_txt = tlu_txt.replace(old_s, new_s, 1)
+          tlu.write_text(tlu_txt, encoding="utf-8")
+
+          tl_cls = Path("src/app/Husk/TranslationLayer.swift")
+          tlc_txt = tl_cls.read_text(encoding="utf-8")
+          tlc_patches = [
+              (
+                  "        _uiHidden = State(initialValue: loaded.cleanView)\n        cleanLayout = loaded.cleanView",
+                  "        _uiHidden = State(initialValue: SingleGameBootstrap.isStandaloneMode ? true : loaded.cleanView)\n        cleanLayout = SingleGameBootstrap.isStandaloneMode ? true : loaded.cleanView",
+              ),
+              (
+                  "    private func toggleInterface() {\n        withAnimation(.easeInOut(duration: 0.15)) { uiHidden.toggle() }\n        if uiHidden { showHint() }\n    }",
+                  "    private func toggleInterface() {\n        if SingleGameBootstrap.isStandaloneMode { return }\n        withAnimation(.easeInOut(duration: 0.15)) { uiHidden.toggle() }\n        if uiHidden { showHint() }\n    }",
+              ),
+              (
+                  "    private func showHint() {\n        hint = true",
+                  "    private func showHint() {\n        if SingleGameBootstrap.isStandaloneMode { return }\n        hint = true",
+              ),
+              (
+                  "                    TLScreenView(showsStats: settings.showStats && !uiHidden, onThreeFingerTap: { toggleInterface() })",
+                  "                    TLScreenView(showsStats: !SingleGameBootstrap.isStandaloneMode && settings.showStats && !uiHidden, onThreeFingerTap: { toggleInterface() })",
+              ),
+          ]
+          for old_s, new_s in tlc_patches:
+              assert old_s in tlc_txt, f"TranslationLayer.swift anchor missing: {old_s[:50]}"
+              tlc_txt = tlc_txt.replace(old_s, new_s, 1)
+          tl_cls.write_text(tlc_txt, encoding="utf-8")
+
+          wav = Path("src/app/Husk/WebAppViews.swift")
+          wav_txt = wav.read_text(encoding="utf-8")
+          wav_old = (
+              '            HStack(spacing: 12) {\n'
+              '                Button { dismiss() } label: { Label("Close", systemImage: "xmark").font(.system(size: 13, weight: .semibold)) }\n'
+              '                Button { WebAppRuntime.runtime(for: app)?.back() } label: {\n'
+              '                    Label("Back", systemImage: "chevron.backward").font(.system(size: 13, weight: .semibold))\n'
               '                }\n'
-              '            } label: {\n'
-              '                Label(SingleGameBootstrap.isStandaloneMode ? "Settings" : "Close", systemImage: SingleGameBootstrap.isStandaloneMode ? "slider.horizontal.3" : "xmark").font(.system(size: 13, weight: .semibold))\n'
-              '            }'
+              '                Spacer()\n'
+              '                Text(app.label).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)\n'
+              '            }\n'
+              '            .padding(.horizontal, 14)\n'
+              '            .frame(height: 30)\n'
+              '            .background(Color(uiColor: .systemBackground))'
           )
-          assert close_old in tlu_txt, "Expected Close button anchor not found in TLUnityView.swift"
-          tlu.write_text(tlu_txt.replace(close_old, close_new, 1), encoding="utf-8")
+          assert wav_old in wav_txt, "WebAppViews.swift bar anchor missing"
+          wav_txt = wav_txt.replace(wav_old, "            if !SingleGameBootstrap.isStandaloneMode {\n" + wav_old + "\n            }", 1)
+          wav.write_text(wav_txt, encoding="utf-8")
 
           # 2. Strip HuskJITHelper & HuskDownloadsWidget extensions (not needed for JIT-less Standalone IPA;
           #    avoids StikJIT Swift 6.4.2 requirement on macos-15 AND saves 2 free Apple ID App IDs per game!)
