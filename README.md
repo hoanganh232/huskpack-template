@@ -5,6 +5,9 @@
 <h1 align="center">HuskPack — Chuyển đổi &amp; Tối ưu APK sang iOS IPA Không Cần JIT</h1>
 
 <p align="center">
+  <a href="https://github.com/Leviidev/Husk">
+    <img src="https://img.shields.io/badge/Powered%20by-Leviidev%2FHusk-6366F1?style=flat&logo=github" alt="Powered by Leviidev/Husk" />
+  </a>
   <a href="https://github.com/hoanganh232/huskpack-template/actions/workflows/build-template.yml">
     <img src="https://github.com/hoanganh232/huskpack-template/actions/workflows/build-template.yml/badge.svg" alt="Build HuskPack Template IPA" />
   </a>
@@ -15,6 +18,9 @@
     <img src="https://img.shields.io/badge/License-GPL--2.0--or--later-F59E0B?style=flat" alt="License GPL-2.0-or-later" />
   </a>
 </p>
+
+> [!NOTE]
+> **Dự án gốc:** Nhánh **HuskPack** được phát triển dựa trên nền tảng đột phá của **[Leviidev/Husk](https://github.com/Leviidev/Husk)** — lõi chạy ứng dụng Android không cần JIT trên iOS.
 
 **HuskPack** là bộ công cụ chạy trên **Windows** giúp phân tích, tối ưu bộ nhớ và chuyển đổi game Android (`.apk`, `.xapk`, `.apks`, `.apkm`) thành **một file `.ipa` iOS độc lập hoàn chỉnh**. Chỉ cần cài thẳng lên iPhone qua **Sideloadly / SideStore / AltStore** bằng Apple ID miễn phí rồi chạm biểu tượng game ngoài màn hình chính là chơi — **không cần bật JIT**, **không cần nhập chứng chỉ `.p12`**, và **không cần mua máy Mac**.
 
@@ -44,7 +50,7 @@ flowchart LR
 1. **Phân tích & Tối ưu (`Inspector & Optimizer`):**
    - Nhận diện tự động Engine (**Unity IL2CPP / Mono, Cocos2d-x, Unreal Engine, Godot, libGDX**), kiểm tra ABI, Anti-cheat, LuaJIT/uLua và dự báo nguy cơ văng RAM (Jetsam).
    - Gộp Split APK (`.xapk`, `.apks`, `.apkm`), trích xuất OBB, cắt bỏ toàn bộ thư viện 32-bit/x86 thừa (`armeabi-v7a`, `x86`, `x86_64`).
-   - Tự động hạ độ phân giải Texture quá khổ (`UnityPy` + `Pillow`) theo cấu hình từng đời máy (`<= 1024px` hoặc `<= 512px` cho iPhone 3 GB RAM) và tiêm cấu hình tiết kiệm VRAM vào `boot.config` / `DeviceProfiles.ini`.
+   - Tự động hạ độ phân giải Texture 3D quá khổ (`UnityPy`) theo cấu hình từng đời máy (`<= 1024px` cho iPhone 3–4 GB RAM; tự động giữ nguyên 100% ảnh sprite 2D/atlas của Cocos2d-x) và tiêm cấu hình tiết kiệm VRAM vào `boot.config` / `DeviceProfiles.ini`.
    - Lưu thư viện `.so` và `resources.arsc` không nén (`ZIP_STORED`) để iOS ánh xạ `mmap` trực tiếp từ bộ nhớ lưu trữ, giảm mạnh RAM chiếm dụng.
 2. **Biên dịch AOT Native ngay trên Windows (`husk-elf2macho.exe`):**
    - Biên dịch tĩnh bằng MinGW-w64 từ lõi AOT của [Leviidev/Husk](https://github.com/Leviidev/Husk) v3.5.1, chạy đa luồng kèm bộ nhớ đệm (`cache/aot_v11`).
@@ -94,11 +100,10 @@ Qua kiểm thử thực chiến trên **iPhone SE 2 (iOS 26.5.2)** với nhiều
 
 | Cấu hình | Thiết bị phù hợp | Giới hạn Texture | Chiến lược RAM |
 | :--- | :--- | :---: | :--- |
-| **`iphone-se2`** *(Mặc định)* | iPhone SE 2 / SE 3 / XR / 11 (3–4 GB RAM) | `1024 px` | Cân bằng nét 750p & chống Jetsam OOM |
-| **`iphone-se2-ultra`** | iPhone SE 2 chạy game Unity 3D nặng | `512 px` | Tiết kiệm VRAM tối đa cho máy 3 GB RAM |
-| **`iphone-4gb`** | iPhone 11 / 12 / 13 / 13 mini (4 GB RAM) | `1024 px` | Tiêu chuẩn mượt mà, hạ nhẹ tài nguyên thừa |
+| **`iphone-se2`** *(Mặc định)* | iPhone SE 2 / XR / X / 8 Plus (3 GB RAM) | `1024 px` | Cân bằng nét 750p & chống Jetsam OOM |
+| **`iphone-4gb`** | iPhone SE 3 / XS / 11 / 12 / 13 (4 GB RAM) | `1024 px` | Tiêu chuẩn mượt mà, hạ nhẹ tài nguyên thừa |
 | **`iphone-6gb`** | iPhone 12 Pro / 13 Pro / 14 / 15 (6 GB RAM) | `2048 px` | Giữ chất lượng đồ họa cao |
-| **`iphone-8gb`** | iPhone 15 Pro / 16 / 16 Pro (8 GB RAM) | `2048 px` | Toàn bộ hiệu năng & chất lượng gốc |
+| **`iphone-8gb`** | iPhone 15 Pro / 16 / 16 Pro (8 GB RAM+) | `4096 px` | Toàn bộ hiệu năng & chất lượng gốc |
 
 ---
 
