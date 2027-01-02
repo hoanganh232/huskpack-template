@@ -304,7 +304,47 @@ jobs:
           )
           jni_c.write_text(jtxt.replace(jni_anchor, jni_repl, 1), encoding="utf-8")
 
-          print("Patched HuskApp, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, and safe JNI empty-String fallback!")
+          # 7. Android Bionic NULL-safe DIR* wrappers in husk-tl-bionic-io.c
+          #    Real Android Bionic checks dp == NULL and returns NULL/-1/EBADF/EINVAL safely
+          #    instead of segfaulting at &g->lock (offset 0x140).
+          bio_c = Path("src/translation-layer-next/husk-tl-bionic-io.c")
+          btxt = bio_c.read_text(encoding="utf-8")
+          bio_patches = [
+              (
+                  'static int b_closedir(void *dp)\n{\n    guest_dir *g = dp;',
+                  'static int b_closedir(void *dp)\n{\n    if (!dp) { tl_set_guest_errno(22); return -1; }\n    guest_dir *g = dp;',
+              ),
+              (
+                  'static void *b_opendir(const char *p)\n{\n    if (p && strstr(p, "jar:file:"))',
+                  'static void *b_opendir(const char *p)\n{\n    if (!p) { tl_set_guest_errno(14); return NULL; }\n    if (p && strstr(p, "jar:file:"))',
+              ),
+              (
+                  'static int b_dirfd(void *dp) { guest_dir *g = dp; if (!g->dir) { tl_set_guest_errno(95); return -1; } return dirfd(g->dir); }',
+                  'static int b_dirfd(void *dp) { if (!dp) { tl_set_guest_errno(22); return -1; } guest_dir *g = dp; if (!g->dir) { tl_set_guest_errno(95); return -1; } return dirfd(g->dir); }',
+              ),
+              (
+                  'static void b_rewinddir(void *dp)\n{\n    guest_dir *g = dp;',
+                  'static void b_rewinddir(void *dp)\n{\n    if (!dp) return;\n    guest_dir *g = dp;',
+              ),
+              (
+                  'static int b_readdir_r(void *dp, guest_dirent *entry, guest_dirent **result)\n{\n    guest_dir *g = dp;',
+                  'static int b_readdir_r(void *dp, guest_dirent *entry, guest_dirent **result)\n{\n    if (!dp || !entry || !result) { if (result) *result = NULL; return !dp ? 9 : 22; }\n    guest_dir *g = dp;',
+              ),
+              (
+                  'static void *b_readdir(void *dp)\n{\n    guest_dir *g = dp;',
+                  'static void *b_readdir(void *dp)\n{\n    if (!dp) { tl_set_guest_errno(9); return NULL; }\n    guest_dir *g = dp;',
+              ),
+              (
+                  'static int b_scandir(const char *path, guest_dirent ***list, int (*filter)(const guest_dirent *), int (*cmp)(const guest_dirent **, const guest_dirent **))\n{\n    char b[1024];',
+                  'static int b_scandir(const char *path, guest_dirent ***list, int (*filter)(const guest_dirent *), int (*cmp)(const guest_dirent **, const guest_dirent **))\n{\n    if (!path || !list) { tl_set_guest_errno(22); return -1; }\n    char b[1024];',
+              ),
+          ]
+          for old_s, new_s in bio_patches:
+              assert old_s in btxt, f"bionic-io anchor not found: {old_s[:50]}"
+              btxt = btxt.replace(old_s, new_s, 1)
+          bio_c.write_text(btxt, encoding="utf-8")
+
+          print("Patched HuskApp, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, safe JNI String, and NULL-safe DIR*!")
           PY
 
       - name: Build HuskPack-Template-SingleGame.ipa
