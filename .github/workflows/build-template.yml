@@ -286,6 +286,14 @@ jobs:
                   "        if engine == .unity, !SingleGameBootstrap.isStandaloneMode { addSubview(stats) }",
               ),
               (
+                  "            // Android's back gesture: a swipe in from the left edge.\n            let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))\n            back.edges = .left\n            addGestureRecognizer(back)",
+                  "            // Android's back gesture: disabled in standalone/landscape games so left-edge thumb swipes never trigger Activity.finish()/exit(0).\n            if !SingleGameBootstrap.isStandaloneMode && portrait {\n                let back = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(edgeSwiped(_:)))\n                back.edges = .left\n                addGestureRecognizer(back)\n            }",
+              ),
+              (
+                  "    @objc private func edgeSwiped(_ g: UIScreenEdgePanGestureRecognizer) {\n        if g.state == .ended, g.translation(in: self).x > 60 { if engine == .java { husk_java_back() } else { husk_flutter_back() } }\n    }",
+                  "    @objc private func edgeSwiped(_ g: UIScreenEdgePanGestureRecognizer) {\n        if SingleGameBootstrap.isStandaloneMode || !portrait { return }\n        if g.state == .ended, g.translation(in: self).x > 60 { if engine == .java { husk_java_back() } else { husk_flutter_back() } }\n    }",
+              ),
+              (
                   "        _uiHidden = State(initialValue: loaded.cleanView)",
                   "        _uiHidden = State(initialValue: SingleGameBootstrap.isStandaloneMode ? true : loaded.cleanView)",
               ),
@@ -652,7 +660,511 @@ jobs:
           assert gl_old in atxt, "husk-tl-dvm-android.c gl_main anchor not found"
           dvm_a.write_text(atxt.replace(gl_old, gl_new, 1), encoding="utf-8")
 
-          print("Patched HuskApp, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, safe JNI String, NULL-safe DIR*, and GLSurfaceView layout wait!")
+          # 9. Thread-safe UnitySendMessage delivery queue in husk-tl-unity.c (Unity 2017 String & Unity 2019+/6 byte[] signatures)
+          uni_c = Path("src/translation-layer-next/husk-tl-unity.c")
+          utxt = uni_c.read_text(encoding="utf-8")
+          uni_fwd = "static void keyboard_install(void);\nstatic void keyboard_deliver(void);"
+          assert uni_fwd in utxt, "husk-tl-unity.c keyboard_deliver forward anchor not found"
+          utxt = utxt.replace(
+              uni_fwd,
+              uni_fwd + "\nstatic void unity_messages_deliver(void);\nvoid tl_unity_queue_message(const char *go, const char *method, const char *msg);\nvoid tl_unity_reset_messages(void);",
+              1,
+          )
+          uni_loop = "        keyboard_deliver();"
+          assert uni_loop in utxt, "husk-tl-unity.c keyboard_deliver call anchor not found"
+          utxt = utxt.replace(uni_loop, "        keyboard_deliver();\n        unity_messages_deliver();", 1)
+          uni_run = "bool tl_unity_run(void)\n{"
+          assert uni_run in utxt, "husk-tl-unity.c tl_unity_run anchor not found"
+          utxt = utxt.replace(uni_run, "bool tl_unity_run(void)\n{\n    tl_unity_reset_messages();", 1)
+          uni_kb_old = (
+              'static void keyboard_install(void)\n'
+              '{\n'
+              '    static const char *classes[] = { "com/unity3d/player/UnityPlayer", "com/unity3d/player/UnityPlayerForActivityOrService", "com/unity3d/player/UnityPlayerForGameActivity" };\n'
+              '    static tl_jhle table[3 * 4 + 1];\n'
+              '    static bool installed;\n'
+              '    if (installed) return;\n'
+              '    installed = true;\n'
+              '    for (int i = 0; i < 3; i++) {\n'
+              '        table[i * 4 + 0] = (tl_jhle){ classes[i], "showSoftInput", NULL, UnityPlayer_showSoftInput };\n'
+              '        table[i * 4 + 1] = (tl_jhle){ classes[i], "hideSoftInput", "()V", UnityPlayer_hideSoftInput };\n'
+              '        table[i * 4 + 2] = (tl_jhle){ classes[i], "setSoftInputStr", "(Ljava/lang/String;)V", UnityPlayer_setSoftInputStr };\n'
+              '        table[i * 4 + 3] = (tl_jhle){ classes[i], "setHideInputField", "(Z)V", Unity_noop };\n'
+              '    }\n'
+              '    tl_jni_register_hle(table);\n'
+              '}'
+          )
+          uni_kb_new = '''typedef struct {
+              char go[128];
+              char method[128];
+              char msg[2048];
+          } tl_unity_msg_item;
+
+          static struct {
+              pthread_mutex_t lock;
+              tl_unity_msg_item q[32];
+              int count;
+          } M_Q = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+          void tl_unity_reset_messages(void)
+          {
+              pthread_mutex_lock(&M_Q.lock);
+              M_Q.count = 0;
+              pthread_mutex_unlock(&M_Q.lock);
+          }
+
+          void tl_unity_queue_message(const char *go, const char *method, const char *msg)
+          {
+              if (!go || !method) return;
+              pthread_mutex_lock(&M_Q.lock);
+              if (M_Q.count < 32) {
+                  tl_unity_msg_item *it = &M_Q.q[M_Q.count++];
+                  snprintf(it->go, sizeof(it->go), "%s", go);
+                  snprintf(it->method, sizeof(it->method), "%s", method);
+                  snprintf(it->msg, sizeof(it->msg), "%s", msg ? msg : "");
+              }
+              pthread_mutex_unlock(&M_Q.lock);
+          }
+
+          static void unity_messages_deliver(void)
+          {
+              tl_unity_msg_item local[32];
+              int n = 0;
+              pthread_mutex_lock(&M_Q.lock);
+              if (M_Q.count > 0) {
+                  n = M_Q.count;
+                  memcpy(local, M_Q.q, (size_t)n * sizeof(tl_unity_msg_item));
+                  M_Q.count = 0;
+              }
+              pthread_mutex_unlock(&M_Q.lock);
+              if (!n) return;
+
+              typedef void (*send_fn)(void *env, void *jcls, void *go, void *method, void *msg);
+              send_fn fn_str = (send_fn)native_quiet("nativeUnitySendMessage", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+              send_fn fn_bytes = fn_str ? NULL : (send_fn)native_quiet("nativeUnitySendMessage", "(Ljava/lang/String;Ljava/lang/String;[B)V");
+              if (!fn_str && !fn_bytes) {
+                  tl_log_line("unity: nativeUnitySendMessage not registered; dropping %d message(s)", n);
+                  return;
+              }
+              jobj *ucls = tl_jni_class_object("com/unity3d/player/UnityPlayer");
+              for (int i = 0; i < n; i++) {
+                  jobj *jgo = tl_jni_new_string(local[i].go);
+                  jobj *jmeth = tl_jni_new_string(local[i].method);
+                  if (fn_str) {
+            jobj *jmsg = tl_jni_new_string(local[i].msg);
+            fn_str(tl_jni_env(), ucls, jgo, jmeth, jmsg);
+            tl_jni_unref(jmsg);
+                  } else {
+            uint32_t blen = (uint32_t)strlen(local[i].msg);
+            jobj *jarr = tl_jni_new_prim_array('B', blen);
+            if (jarr && blen) memcpy(jarr->arr.data, local[i].msg, blen);
+            fn_bytes(tl_jni_env(), ucls, jgo, jmeth, jarr);
+            if (jarr) tl_jni_unref(jarr);
+                  }
+                  tl_jni_unref(jmeth);
+                  tl_jni_unref(jgo);
+                  if (tl_jni_pending()) tl_jni_clear();
+                  tl_log_line("unity: UnitySendMessage(%s, %s, %s)", local[i].go, local[i].method, local[i].msg);
+              }
+          }
+
+          static void UnityPlayer_UnitySendMessage(tl_jcall *c)
+          {
+              const char *go = c->args[0].l ? tl_jni_string(c->args[0].l) : "";
+              const char *meth = c->args[1].l ? tl_jni_string(c->args[1].l) : "";
+              const char *msg = c->args[2].l ? tl_jni_string(c->args[2].l) : "";
+              tl_unity_queue_message(go ? go : "", meth ? meth : "", msg ? msg : "");
+          }
+
+          static void keyboard_install(void)
+          {
+              static const char *classes[] = { "com/unity3d/player/UnityPlayer", "com/unity3d/player/UnityPlayerForActivityOrService", "com/unity3d/player/UnityPlayerForGameActivity" };
+              static tl_jhle table[3 * 5 + 1];
+              static bool installed;
+              if (installed) return;
+              installed = true;
+              for (int i = 0; i < 3; i++) {
+                  table[i * 5 + 0] = (tl_jhle){ classes[i], "showSoftInput", NULL, UnityPlayer_showSoftInput };
+                  table[i * 5 + 1] = (tl_jhle){ classes[i], "hideSoftInput", "()V", UnityPlayer_hideSoftInput };
+                  table[i * 5 + 2] = (tl_jhle){ classes[i], "setSoftInputStr", "(Ljava/lang/String;)V", UnityPlayer_setSoftInputStr };
+                  table[i * 5 + 3] = (tl_jhle){ classes[i], "setHideInputField", "(Z)V", Unity_noop };
+                  table[i * 5 + 4] = (tl_jhle){ classes[i], "UnitySendMessage", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", UnityPlayer_UnitySendMessage };
+              }
+              tl_jni_register_hle(table);
+          }'''
+          assert uni_kb_old in utxt, "husk-tl-unity.c keyboard_install anchor not found"
+          uni_c.write_text(utxt.replace(uni_kb_old, uni_kb_new, 1), encoding="utf-8")
+
+          # 10. Seacow U3D SDK (com.seacow.u3d.SdkManager / SCBase / SoundPlayer / SoundRecorder) HLE bridge in husk-tl-jni-hle.c
+          #     Enables online overseas login (ShowHWLoginSelection / OfficialQuietLogin) & persistent auto-login token saving.
+          hle_c = Path("src/translation-layer-next/husk-tl-jni-hle.c")
+          hle_txt = hle_c.read_text(encoding="utf-8")
+          hle_fn_anchor = "static void FmodAM_noDevice(tl_jcall *c) { c->ret.i = -1; }"
+          assert hle_fn_anchor in hle_txt, "husk-tl-jni-hle.c FmodAM_noDevice anchor not found"
+          seacow_impl = '''static void FmodAM_noDevice(tl_jcall *c) { c->ret.i = -1; }
+
+          /* ----------------------------------------------------- Seacow U3D SDK HLE */
+          extern void tl_unity_queue_message(const char *go, const char *method, const char *msg);
+
+          static int g_sc_app_start = 1;
+          static int g_sc_sdk_type = 0;
+          static char g_sc_clip[2048];
+
+          static bool sc_json_get(const char *json, const char *key, char *out, size_t cap)
+          {
+              if (!out || !cap) return false;
+              out[0] = 0;
+              if (!json || !key) return false;
+              char pat[128];
+              snprintf(pat, sizeof(pat), "\\"%s\\"", key);
+              const char *p = strstr(json, pat);
+              if (!p) return false;
+              p += strlen(pat);
+              while (*p == ' ' || *p == '\\t' || *p == '\\r' || *p == '\\n') p++;
+              if (*p != ':') return false;
+              p++;
+              while (*p == ' ' || *p == '\\t' || *p == '\\r' || *p == '\\n') p++;
+              size_t i = 0;
+              if (*p == '"') {
+                  p++;
+                  while (*p && *p != '"') {
+            if (*p == '\\\\' && p[1]) p++;
+            if (i + 1 < cap) out[i++] = *p;
+            p++;
+                  }
+                  out[i] = 0;
+                  return true;
+              }
+              while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\\t' && *p != '\\r' && *p != '\\n') {
+                  if (i + 1 < cap) out[i++] = *p;
+                  p++;
+              }
+              out[i] = 0;
+              return i > 0;
+          }
+
+          static const char *sc_openudid(void)
+          {
+              static char udid[40];
+              if (udid[0]) return udid;
+              char path[750];
+              snprintf(path, sizeof(path), "%s/files/.huskpack_openudid", H.host);
+              FILE *fp = fopen(path, "rb");
+              if (fp) {
+                  size_t n = fread(udid, 1, 32, fp);
+                  fclose(fp);
+                  if (n >= 16) {
+            udid[n] = 0;
+            for (size_t k = 0; k < n; k++) {
+                if (udid[k] == '\\r' || udid[k] == '\\n') { udid[k] = 0; break; }
+            }
+            if (strlen(udid) >= 16) return udid;
+                  }
+              }
+              uint8_t rnd[16];
+              arc4random_buf(rnd, sizeof(rnd));
+              for (int i = 0; i < 16; i++) snprintf(udid + i * 2, 3, "%02x", rnd[i]);
+              udid[32] = 0;
+              fp = fopen(path, "wb");
+              if (fp) { fwrite(udid, 1, 32, fp); fclose(fp); }
+              return udid;
+          }
+
+          static void sc_autologin_path(char *buf, size_t cap)
+          {
+              snprintf(buf, cap, "%s/files/.huskpack_sc_autologin.json", H.host);
+          }
+
+          static void Seacow_init(tl_jcall *c)
+          {
+              (void)c;
+              g_sc_app_start = 1;
+              g_sc_sdk_type = 0;
+              tl_log_line("seacow: SdkManager.init()");
+          }
+
+          static void Seacow_initSdk(tl_jcall *c)
+          {
+              (void)c;
+              g_sc_app_start = 1;
+              g_sc_sdk_type = 0;
+              tl_log_line("seacow: SdkManager.initSdk() -> onInitResult(0)");
+              tl_unity_queue_message("SdkManagerRoot", "onInitResult", "0");
+          }
+
+          static void Seacow_login(tl_jcall *c)
+          {
+              (void)c;
+              if (g_sc_app_start) {
+                  g_sc_app_start = 0;
+                  char path[750];
+                  sc_autologin_path(path, sizeof(path));
+                  FILE *fp = fopen(path, "rb");
+                  if (fp) {
+            char json[2048];
+            size_t n = fread(json, 1, sizeof(json) - 1, fp);
+            fclose(fp);
+            json[n] = 0;
+            char token[512], chan[128], st[64], acc[256], srv[128];
+            if (sc_json_get(json, "SaveToken", token, sizeof(token)) && token[0]
+                && sc_json_get(json, "ChannelId", chan, sizeof(chan)) && chan[0]) {
+                sc_json_get(json, "SdkType", st, sizeof(st));
+                sc_json_get(json, "AccountName", acc, sizeof(acc));
+                sc_json_get(json, "Server", srv, sizeof(srv));
+                char res[900], info[700];
+                snprintf(res, sizeof(res), "0|split|%s|split|%s|split|701", token, chan);
+                snprintf(info, sizeof(info), "{\\"sdkType\\":\\"%s\\",\\"account\\":\\"%s\\",\\"server\\":\\"%s\\"}", st, acc, srv);
+                tl_log_line("seacow: auto-login restored for account=%s channel=%s", acc, chan);
+                tl_unity_queue_message("SdkManagerRoot", "onLoginResult", res);
+                tl_unity_queue_message("SdkManagerRoot", "onSdkLoginInfo", info);
+                return;
+            }
+                  }
+              }
+              if (g_sc_sdk_type == 1) {
+                  tl_log_line("seacow: login(sdkType=1) -> OfficialQuietLogin");
+                  tl_unity_queue_message("SdkManagerRoot", "OfficialQuietLogin", "");
+              } else {
+                  tl_log_line("seacow: login(sdkType=%d) -> ShowHWLoginSelection", g_sc_sdk_type);
+                  tl_unity_queue_message("SdkManagerRoot", "ShowHWLoginSelection", "");
+              }
+          }
+
+          static void Seacow_logout(tl_jcall *c)
+          {
+              (void)c;
+              char path[750];
+              sc_autologin_path(path, sizeof(path));
+              unlink(path);
+              g_sc_app_start = 0;
+              g_sc_sdk_type = 0;
+              tl_log_line("seacow: logout -> onLogoutResult(0)");
+              tl_unity_queue_message("SdkManagerRoot", "onLogoutResult", "0");
+          }
+
+          static void Seacow_switchAccount(tl_jcall *c)
+          {
+              (void)c;
+              char path[750];
+              sc_autologin_path(path, sizeof(path));
+              unlink(path);
+              g_sc_app_start = 0;
+              g_sc_sdk_type = 0;
+              tl_log_line("seacow: switchAccount -> onLogoutResult(0) + ShowHWLoginSelection");
+              tl_unity_queue_message("SdkManagerRoot", "onLogoutResult", "0");
+              tl_unity_queue_message("SdkManagerRoot", "ShowHWLoginSelection", "");
+          }
+
+          static void Seacow_switchAccountWithParam(tl_jcall *c)
+          {
+              const char *param = S(c->args[0].l);
+              char st_str[64];
+              int st = 0;
+              if (sc_json_get(param, "sdkType", st_str, sizeof(st_str)) && st_str[0]) st = atoi(st_str);
+              g_sc_app_start = 0;
+              g_sc_sdk_type = st;
+              tl_log_line("seacow: switchAccountWithParam(%s) -> sdkType=%d", param, st);
+              if (st == 1) {
+                  tl_unity_queue_message("SdkManagerRoot", "onLogoutResult", "0");
+                  tl_unity_queue_message("SdkManagerRoot", "OfficialQuietLogin", "");
+              } else {
+                  tl_unity_queue_message("SdkManagerRoot", "ShowHWLoginSelection", "");
+              }
+          }
+
+          static void Seacow_checkoutSdkAccount(tl_jcall *c)
+          {
+              (void)c;
+              char path[750];
+              sc_autologin_path(path, sizeof(path));
+              unlink(path);
+              g_sc_app_start = 0;
+              g_sc_sdk_type = 0;
+              tl_unity_queue_message("SdkManagerRoot", "onSdkCheckoutResult", "0");
+          }
+
+          static void Seacow_CallPlatformMethod(tl_jcall *c)
+          {
+              const char *m = S(c->args[0].l);
+              const char *p = S(c->args[1].l);
+              tl_log_line("seacow: CallPlatformMethod(%s, len=%zu)", m, strlen(p));
+              if (!strcmp(m, "SCSaveAutoLoginToken")) {
+                  char path[750];
+                  sc_autologin_path(path, sizeof(path));
+                  if (!p[0]) {
+            unlink(path);
+                  } else {
+            FILE *fp = fopen(path, "wb");
+            if (fp) { fwrite(p, 1, strlen(p), fp); fclose(fp); }
+                  }
+                  c->ret = vl(STR(""));
+                  return;
+              }
+              if (!strcmp(m, "GetPushDeviceType")) {
+                  c->ret = vl(STR("1"));
+                  return;
+              }
+              c->ret = vl(STR(""));
+          }
+
+          static void Seacow_getOpenUDID(tl_jcall *c) { c->ret = vl(STR(sc_openudid())); }
+          static void Seacow_getDeviceModel(tl_jcall *c) { c->ret = vl(STR("iPhone12,8")); }
+          static void Seacow_getPerformsInfo(tl_jcall *c) { c->ret = vl(STR("3072|split|65536|split|65536|split|15|split|Apple A13 Bionic|split|2650")); }
+          static void Seacow_getDeviceInfo(tl_jcall *c)
+          {
+              char buf[256];
+              snprintf(buf, sizeof(buf), "Device:iPhone12,8 OS Version:26.5.2 AppVersion:%s", H.version_name[0] ? H.version_name : "1.0");
+              c->ret = vl(STR(buf));
+          }
+
+          static void SCBase_copyText(tl_jcall *c) { snprintf(g_sc_clip, sizeof(g_sc_clip), "%s", S(c->args[1].l)); }
+          static void SCBase_getText(tl_jcall *c) { c->ret = vl(STR(g_sc_clip)); }
+          static void SCBase_getAndroidVer(tl_jcall *c) { c->ret = vl(STR("14,34")); }
+          static void SCBase_getCpuName(tl_jcall *c) { c->ret = vl(STR("Apple A13 Bionic")); }
+          static void SCBase_getCpuFreq(tl_jcall *c) { c->ret = vl(STR("2650000")); }
+          static void SCBase_getLang(tl_jcall *c) { c->ret = vl(STR("zh_CN")); }
+          static void SCBase_getAppCpuTime(tl_jcall *c) { c->ret.j = 1000; }
+          static void SCBase_getCpuRate(tl_jcall *c)
+          {
+              jobj *a = tl_jni_new_prim_array('F', 2);
+              if (a && a->arr.data) { float *f = a->arr.data; f[0] = 15.0f; f[1] = 10.0f; }
+              c->ret = vl(a);
+          }
+          static void SCBase_getMemPair(tl_jcall *c)
+          {
+              jobj *a = tl_jni_new_prim_array('J', 2);
+              if (a && a->arr.data) { int64_t *v = a->arr.data; v[0] = 3072; v[1] = 1800; }
+              c->ret = vl(a);
+          }
+          static void SCBase_getDiskPair(tl_jcall *c)
+          {
+              jobj *a = tl_jni_new_prim_array('J', 2);
+              if (a && a->arr.data) { int64_t *v = a->arr.data; v[0] = 65536; v[1] = 32768; }
+              c->ret = vl(a);
+          }
+          static void SCSoundPlayer_getInstance(tl_jcall *c)
+          {
+              static jobj *one;
+              if (!one) one = make("com/seacow/base/SoundPlayer");
+              c->ret = vl(one);
+          }
+          static void SCSoundRecorder_getInstance(tl_jcall *c)
+          {
+              static jobj *one;
+              if (!one) one = make("com/seacow/base/SoundRecorder");
+              c->ret = vl(one);
+          }
+          static void SCSoundRecorder_zeroD(tl_jcall *c) { c->ret.d = 0.0; }
+          static void SCSoundRecorder_zeroF(tl_jcall *c) { c->ret.f = 0.0f; }'''
+          hle_txt = hle_txt.replace(hle_fn_anchor, seacow_impl, 1)
+
+          hle_cls_anchor = '    { "android/content/SharedPreferences$Editor", "java/lang/Object" }, { "java/util/Iterator", "java/lang/Object" },'
+          assert hle_cls_anchor in hle_txt, "husk-tl-jni-hle.c k_classes anchor not found"
+          hle_txt = hle_txt.replace(
+              hle_cls_anchor,
+              hle_cls_anchor
+              + '\n    { "com/seacow/u3d/SdkManager", "java/lang/Object" }, { "com/seacow/u3d/SeacowU3dActivity", "android/app/Activity" },'
+              + '\n    { "com/seacow/base/SCBase", "java/lang/Object" }, { "com/seacow/base/SoundPlayer", "java/lang/Object" }, { "com/seacow/base/SoundRecorder", "java/lang/Object" },',
+              1,
+          )
+
+          hle_tbl_anchor = '    M("java/lang/reflect/Constructor", "getDeclaringClass", "()Ljava/lang/Class;", Member_getDeclaringClass),\n    { NULL, NULL, NULL, NULL }'
+          assert hle_tbl_anchor in hle_txt, "husk-tl-jni-hle.c k_hle end anchor not found"
+          seacow_tbl = '''    M("java/lang/reflect/Constructor", "getDeclaringClass", "()Ljava/lang/Class;", Member_getDeclaringClass),
+              M("com/seacow/u3d/SdkManager", "<init>", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "init", "(Landroid/content/Context;)V", Seacow_init),
+              M("com/seacow/u3d/SdkManager", "initSdk", "()V", Seacow_initSdk),
+              M("com/seacow/u3d/SdkManager", "login", "()V", Seacow_login),
+              M("com/seacow/u3d/SdkManager", "logout", "()V", Seacow_logout),
+              M("com/seacow/u3d/SdkManager", "switchAccount", "()V", Seacow_switchAccount),
+              M("com/seacow/u3d/SdkManager", "switchAccountWithParam", "(Ljava/lang/String;)V", Seacow_switchAccountWithParam),
+              M("com/seacow/u3d/SdkManager", "checkoutSdkAccount", "(Ljava/lang/String;)V", Seacow_checkoutSdkAccount),
+              M("com/seacow/u3d/SdkManager", "CallPlatformMethod", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Seacow_CallPlatformMethod),
+              M("com/seacow/u3d/SdkManager", "getOpenUDID", "()Ljava/lang/String;", Seacow_getOpenUDID),
+              M("com/seacow/u3d/SdkManager", "getDeviceModel", "()Ljava/lang/String;", Seacow_getDeviceModel),
+              M("com/seacow/u3d/SdkManager", "getPerformsInfo", "()Ljava/lang/String;", Seacow_getPerformsInfo),
+              M("com/seacow/u3d/SdkManager", "IsRunBackground", "()Z", RetFalse),
+              M("com/seacow/u3d/SdkManager", "isCachedAD", "(Ljava/lang/String;)Z", RetFalse),
+              M("com/seacow/u3d/SdkManager", "onBackPressed", "()Z", RetFalse),
+              M("com/seacow/u3d/SdkManager", "onKeyDown", "(ILandroid/view/KeyEvent;)Z", RetFalse),
+              M("com/seacow/u3d/SdkManager", "onKeyUp", "(ILandroid/view/KeyEvent;)Z", RetFalse),
+              M("com/seacow/u3d/SdkManager", "initStatistics", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "scStatistics", "(Ljava/lang/String;Ljava/lang/String;ZZ)V", Noop),
+              M("com/seacow/u3d/SdkManager", "initAD", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "startLoadAD", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "startPlayAD", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "initShare", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "doShare", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "SetExitShowText", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "ShowSystemMessage", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "ShowToastMsg", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "LoginSuccess", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "OnBackProcess", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "OnLoginAccServerSuccess", "(Ljava/lang/String;Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "OpenUrl", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "OpenUrlWithWebview", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "SelectPicture", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "InstallApk", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "charge", "(FLjava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "onCreate", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onStart", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onResume", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onPause", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onStop", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onDestroy", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onRestart", "()V", Noop),
+              M("com/seacow/u3d/SdkManager", "onWindowFocusChanged", "(Z)V", Noop),
+              M("com/seacow/u3d/SdkManager", "onActivityResult", "(IILandroid/content/Intent;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "onConfigurationChanged", "(Landroid/content/res/Configuration;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "onNewIntent", "(Landroid/content/Intent;)V", Noop),
+              M("com/seacow/u3d/SdkManager", "onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V", Noop),
+              M("com/seacow/u3d/SdkManager", "onSaveInstanceState", "(Landroid/os/Bundle;)V", Noop),
+              M("android/app/Activity", "getDeviceInfo", "()Ljava/lang/String;", Seacow_getDeviceInfo),
+              M("android/app/Activity", "registerException", "(Ljava/lang/String;)V", Noop),
+              M("android/app/Activity", "unityBugAlert", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SeacowU3dActivity", "getDeviceInfo", "()Ljava/lang/String;", Seacow_getDeviceInfo),
+              M("com/seacow/u3d/SeacowU3dActivity", "registerException", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/u3d/SeacowU3dActivity", "unityBugAlert", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/base/SCBase", "<init>", "()V", Noop),
+              M("com/seacow/base/SCBase", "copyTextToClipboard", "(Landroid/app/Activity;Ljava/lang/String;)V", SCBase_copyText),
+              M("com/seacow/base/SCBase", "getTextFromClipboard", "()Ljava/lang/String;", SCBase_getText),
+              M("com/seacow/base/SCBase", "getAndroidVersion", "()Ljava/lang/String;", SCBase_getAndroidVer),
+              M("com/seacow/base/SCBase", "getAppCpuTime", "()J", SCBase_getAppCpuTime),
+              M("com/seacow/base/SCBase", "getCpuName", "()Ljava/lang/String;", SCBase_getCpuName),
+              M("com/seacow/base/SCBase", "getCpuRate", "()[F", SCBase_getCpuRate),
+              M("com/seacow/base/SCBase", "getCurCpuFreq", "()Ljava/lang/String;", SCBase_getCpuFreq),
+              M("com/seacow/base/SCBase", "getMaxCpuFreq", "()Ljava/lang/String;", SCBase_getCpuFreq),
+              M("com/seacow/base/SCBase", "getMinCpuFreq", "()Ljava/lang/String;", SCBase_getCpuFreq),
+              M("com/seacow/base/SCBase", "getDeviceModel", "(Landroid/app/Activity;)Ljava/lang/String;", Seacow_getDeviceModel),
+              M("com/seacow/base/SCBase", "getRamMemorySize", "(Landroid/app/Activity;)[J", SCBase_getMemPair),
+              M("com/seacow/base/SCBase", "getRomMemorySize", "()[J", SCBase_getDiskPair),
+              M("com/seacow/base/SCBase", "getSDCardMemorySize", "()[J", SCBase_getDiskPair),
+              M("com/seacow/base/SCBase", "getTotalCpuTime", "()[J", SCBase_getMemPair),
+              M("com/seacow/base/SCBase", "getSysDefaultLanguage", "()Ljava/lang/String;", SCBase_getLang),
+              M("com/seacow/base/SCBase", "getUniqueID", "(Landroid/app/Activity;)Ljava/lang/String;", Seacow_getOpenUDID),
+              M("com/seacow/base/SCBase", "isBackground", "(Landroid/content/Context;)Z", RetFalse),
+              M("com/seacow/base/SCBase", "setScreenUnlock", "(Landroid/app/Activity;I)V", Noop),
+              M("com/seacow/base/SoundPlayer", "<init>", "()V", Noop),
+              M("com/seacow/base/SoundPlayer", "getInstance", "()Lcom/seacow/base/SoundPlayer;", SCSoundPlayer_getInstance),
+              M("com/seacow/base/SoundPlayer", "play", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/base/SoundPlayer", "pause", "()V", Noop),
+              M("com/seacow/base/SoundPlayer", "resume", "()V", Noop),
+              M("com/seacow/base/SoundPlayer", "stop", "()V", Noop),
+              M("com/seacow/base/SoundRecorder", "<init>", "()V", Noop),
+              M("com/seacow/base/SoundRecorder", "getInstance", "()Lcom/seacow/base/SoundRecorder;", SCSoundRecorder_getInstance),
+              M("com/seacow/base/SoundRecorder", "start", "()V", Noop),
+              M("com/seacow/base/SoundRecorder", "start", "(Ljava/lang/String;I)V", Noop),
+              M("com/seacow/base/SoundRecorder", "stop", "()V", Noop),
+              M("com/seacow/base/SoundRecorder", "pause", "()V", Noop),
+              M("com/seacow/base/SoundRecorder", "cancel", "()V", Noop),
+              M("com/seacow/base/SoundRecorder", "delete", "(Ljava/lang/String;)V", Noop),
+              M("com/seacow/base/SoundRecorder", "getAmplitude", "()D", SCSoundRecorder_zeroD),
+              M("com/seacow/base/SoundRecorder", "getAmplitudeEMA", "()D", SCSoundRecorder_zeroD),
+              M("com/seacow/base/SoundRecorder", "getMaxAmplitude", "()D", SCSoundRecorder_zeroD),
+              M("com/seacow/base/SoundRecorder", "getPercentAmplitude", "()F", SCSoundRecorder_zeroF),
+              { NULL, NULL, NULL, NULL }'''
+          hle_c.write_text(hle_txt.replace(hle_tbl_anchor, seacow_tbl, 1), encoding="utf-8")
+
+          print("Patched HuskApp, Pure-Game UI, left-edge Back fix, project.yml, package_ipa.sh, Swift 6.2.4, Unity2017 UWR, safe JNI String, NULL-safe DIR*, GLSurfaceView layout wait, UnitySendMessage queue, and Seacow SDK HLE!")
           PY
 
       - name: Build HuskPack-Template-SingleGame.ipa
